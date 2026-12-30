@@ -1,0 +1,881 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Photo Frame over Bluetooth</title>
+<style>
+	* { box-sizing: border-box; }
+	html, body { min-height: 100%; margin: 0; }
+	body {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 16px;
+		padding: max(16px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+		background: #26282b;
+		color: #fff;
+		font: 17px system-ui, sans-serif;
+	}
+	canvas {
+		display: block;
+		width: min(100%, 800px, (100dvh - 200px) * 400 / 240);
+		min-width: min(100%, 300px);
+		aspect-ratio: 400 / 240;
+		background: #fff;
+		image-rendering: pixelated;
+		touch-action: none;
+		user-select: none;
+		-webkit-user-select: none;
+	}
+	body.offline canvas { opacity: .4; }
+	.controls { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; }
+	button {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 10px;
+		min-height: 48px;
+		padding: 0 20px;
+		border: 1px solid #6b7076;
+		border-radius: 8px;
+		background: #3a3d41;
+		color: inherit;
+		font: inherit;
+		touch-action: manipulation;
+	}
+	button:active { background: #50545a; }
+	button:focus-visible, textarea:focus-visible, summary:focus-visible, input:focus-visible { outline: 3px solid #8ab4ff; outline-offset: 2px; }
+	button:disabled { opacity: .4; }
+	#swatch { width: 20px; height: 20px; border: 2px solid #fff; border-radius: 50%; background: #000; }
+	.white #swatch { background: #fff; }
+	#status { min-height: 1.3em; margin: 0; font-size: 15px; text-align: center; }
+	details { width: min(100%, 500px); }
+	summary { padding: 8px 0; cursor: pointer; }
+	details p { margin: 4px 0 8px; font-size: 15px; }
+	#imageControls { display: grid; gap: 16px; margin-top: 16px; }
+	#imageControls[hidden] { display: none; }
+	#preview { width: 100%; }
+	input[type=range] { display: block; width: 100%; height: 32px; margin: 0; accent-color: #8ab4ff; }
+	input[type=checkbox] { width: 20px; height: 20px; margin: 0; accent-color: #8ab4ff; }
+	.ends { display: flex; justify-content: space-between; font-size: 15px; }
+	.check { display: flex; align-items: center; gap: 10px; }
+	textarea {
+		width: 100%;
+		margin-bottom: 8px;
+		padding: 10px;
+		border: 1px solid #6b7076;
+		border-radius: 8px;
+		background: #1b1d1f;
+		color: inherit;
+		font: 16px ui-monospace, monospace;
+	}
+</style>
+</head>
+<body class="offline">
+<canvas id="canvas" width="400" height="240" aria-label="Drawing area"></canvas>
+<div class="controls">
+	<button id="connect">Connect</button>
+	<button id="color" disabled><span id="swatch"></span><span id="colorName">Black</span></button>
+	<button id="clear" disabled>Clear</button>
+	<button id="get" disabled>Get picture</button>
+	<button id="save" disabled>Save image</button>
+</div>
+<p id="status" role="status">Not connected</p>
+<details id="image">
+	<summary>Send an image</summary>
+	<button id="choose">Choose image</button>
+	<input id="file" type="file" accept="image/*" hidden>
+	<div id="imageControls" hidden>
+		<canvas id="preview" width="400" height="240" role="img" aria-label="Preview"></canvas>
+		<div>
+			<label for="balance">White balance</label>
+			<input id="balance" type="range" min="-100" max="100" value="0">
+			<div class="ends" aria-hidden="true"><span>More black</span><span>More white</span></div>
+		</div>
+		<label class="check"><input id="whole" type="checkbox"> Show the whole image instead of filling the display</label>
+		<button id="sendImage" disabled>Send image</button>
+	</div>
+</details>
+<details>
+	<summary>Send a list of pixels</summary>
+	<p id="help">One pixel per line: x, y, then black or white. Black if left out. x is 0 to 399 and y is 0 to 239.</p>
+	<textarea id="list" rows="6" aria-label="Pixels" aria-describedby="help" spellcheck="false" placeholder="10, 20, black&#10;11, 20, white"></textarea>
+	<button id="send" disabled>Send pixels</button>
+</details>
+
+<script type="module">
+// This is a copy. Change drawing.mjs instead, then run "node bluetooth/update.mjs".
+const Drawing = (() => {
+// BEGIN drawing.mjs
+/*
+	The picture: one bit per pixel, most significant bit leftmost, 1 is black.
+
+	This file runs in three places, so that they all turn the same stroke into exactly the same pixels. It is a module
+	in the firmware, it is served to the phone as "/drawing.mjs", and "bluetooth/index.html" contains a copy. After
+	changing it, run "node bluetooth/update.mjs" to update the copy. It must not import anything.
+*/
+
+const WIDTH = 400;
+const HEIGHT = 240;
+const ROW_BYTES = WIDTH >> 3;
+
+// The pen is a 5 pixel circle. Each entry is how far that row extends either side of center.
+const PEN = Object.freeze([1, 2, 2, 2, 1]);
+const PEN_RADIUS = 2;
+
+const OP_LINE = 1;		// [OP_LINE, black, then for each point: x high, x low, y]
+const OP_CLEAR = 2;		// [OP_CLEAR]
+const OP_PIXELS = 3;	// [OP_PIXELS, black, then for each run: 17 bits of position (y * WIDTH + x), 7 bits of length - 1]
+const OP_ROWS = 4;		// [OP_ROWS, then rows as returned by read]
+const LINE_HEADER = 2;
+const POINT_BYTES = 3;
+const MAX_POINTS = 100;		// also the most runs in a message, which are the same size
+const MAX_RUN = 128;
+const MAX_ROWS_MESSAGE = 500;		// a Bluetooth characteristic holds at most 512 bytes
+
+class Drawing {
+	#lefts = new Int16Array(HEIGHT);		// first and last position of the pen in each row of the current line
+	#rights = new Int16Array(HEIGHT);
+
+	constructor(onChanged) {
+		this.pixels = new Uint8Array(ROW_BYTES * HEIGHT);
+		this.onChanged = onChanged;		// called with the first changed row and the number of rows
+	}
+
+	// Applies one message. Returns false, changing nothing, if the message is malformed.
+	apply(message) {
+		const length = message.length;
+
+		if (OP_CLEAR === message[0]) {
+			if (1 !== length)
+				return false;
+			this.pixels.fill(0);
+			this.onChanged(0, HEIGHT);
+			return true;
+		}
+
+		if (OP_ROWS === message[0]) {
+			const rows = message.subarray(1);
+			if (!this.#check(rows))
+				return false;
+			this.write(rows);
+			return true;
+		}
+
+		if (((OP_LINE !== message[0]) && (OP_PIXELS !== message[0])) || (message[1] > 1) || (length < LINE_HEADER + POINT_BYTES) || ((length - LINE_HEADER) % POINT_BYTES))
+			return false;
+		if (OP_PIXELS === message[0])
+			return this.#pixels(message);
+		for (let i = LINE_HEADER; i < length; i += POINT_BYTES) {
+			if ((((message[i] << 8) | message[i + 1]) >= WIDTH) || (message[i + 2] >= HEIGHT))
+				return false;
+		}
+
+		const black = message[1];
+		let x0, y0, top = HEIGHT, bottom = 0;
+		for (let i = LINE_HEADER; i < length; i += POINT_BYTES) {
+			const x = (message[i] << 8) | message[i + 1], y = message[i + 2];
+			this.#line(x0 ?? x, y0 ?? y, x, y, black);
+			if (y < top) top = y;
+			if (y > bottom) bottom = y;
+			x0 = x;
+			y0 = y;
+		}
+		top = Math.max(top - PEN_RADIUS, 0);
+		bottom = Math.min(bottom + PEN_RADIUS, HEIGHT - 1);
+		this.onChanged(top, bottom - top + 1);
+		return true;
+	}
+
+	#pixels(message) {
+		const length = message.length, black = message[1];
+		const position = i => (message[i] << 9) | (message[i + 1] << 1) | (message[i + 2] >> 7);
+		const count = i => (message[i + 2] & 0x7F) + 1;
+
+		for (let i = LINE_HEADER; i < length; i += POINT_BYTES) {
+			if ((position(i) + count(i)) > (WIDTH * HEIGHT))
+				return false;
+		}
+
+		let top = HEIGHT, bottom = 0;
+		for (let i = LINE_HEADER; i < length; i += POINT_BYTES) {
+			let start = position(i), remain = count(i);
+			while (remain) {		// a run can continue onto the next row
+				const row = Math.floor(start / WIDTH), left = start % WIDTH;
+				const use = Math.min(remain, WIDTH - left);
+				this.#fill(row, left, left + use - 1, black);
+				if (row < top) top = row;
+				if (row > bottom) bottom = row;
+				start += use;
+				remain -= use;
+			}
+		}
+		this.onChanged(top, bottom - top + 1);
+		return true;
+	}
+
+	// Rows starting at y, as many as fit in maximum bytes: [y, number of rows, then each row compressed]. A row is a
+	// series of runs, each [0x80 | (count - 1), value] for a repeated byte or [count - 1, ...values] for others.
+	read(y, maximum) {
+		const pixels = this.pixels;
+		const result = new Uint8Array(maximum);
+		const row = new Uint8Array(ROW_BYTES + 1);		// a compressed row is never bigger than this
+		let used = 2, rows = 0;
+
+		for (; (y + rows) < HEIGHT; rows++) {
+			let i = (y + rows) * ROW_BYTES, size = 0, header = -1;
+			const end = i + ROW_BYTES;
+			while (i < end) {
+				const value = pixels[i];
+				let count = 1;
+				while (((i + count) < end) && (pixels[i + count] === value))
+					count++;
+				if (count > 2) {
+					row[size++] = 0x80 | (count - 1);
+					row[size++] = value;
+					header = -1;
+				}
+				else {
+					if (header < 0) {
+						header = size++;
+						row[header] = 0xFF;		// becomes 0 when count is added
+					}
+					row[header] += count;
+					row.fill(value, size, size + count);
+					size += count;
+				}
+				i += count;
+			}
+			if ((used + size) > maximum)
+				break;
+			result.set(row.subarray(0, size), used);
+			used += size;
+		}
+		result[0] = y;
+		result[1] = rows;
+		return result.slice(0, used);
+	}
+
+	// Replaces rows with the result of read. Returns the number of rows. Throws, changing nothing, if data is malformed.
+	write(data) {
+		if (!this.#check(data))
+			throw new Error("bad rows");
+
+		const y = data[0], rows = data[1];
+		let position = y * ROW_BYTES;
+		for (let i = 2; i < data.length;) {
+			const count = (data[i] & 0x7F) + 1;
+			if (data[i++] & 0x80)
+				this.pixels.fill(data[i++], position, position + count);
+			else {
+				this.pixels.set(data.subarray(i, i + count), position);
+				i += count;
+			}
+			position += count;
+		}
+		this.onChanged(y, rows);
+		return rows;
+	}
+
+	// True if data is exactly the rows that it says it is
+	#check(data) {
+		const length = data.length;
+		if ((length < 2) || !data[1] || ((data[0] + data[1]) > HEIGHT))
+			return false;
+
+		let i = 2, remain = data[1] * ROW_BYTES;
+		while (i < length) {
+			const count = (data[i] & 0x7F) + 1;
+			i += (data[i] & 0x80) ? 2 : count + 1;
+			remain -= count;
+		}
+		return (i === length) && !remain;
+	}
+
+	// Drawing the whole pen at every step is slow on a microcontroller. Because the pen is round, a line covers one
+	// unbroken run of pixels in each row. So, first find where the center of the pen goes, then fill each row once.
+	#line(x0, y0, x1, y1, black) {
+		const lefts = this.#lefts, rights = this.#rights;
+		const top = Math.min(y0, y1), bottom = Math.max(y0, y1);
+		const dx = Math.abs(x1 - x0), sx = (x0 < x1) ? 1 : -1;
+		const dy = -Math.abs(y1 - y0), sy = (y0 < y1) ? 1 : -1;
+		let error = dx + dy, start = x0;
+
+		for (;;) {
+			const e2 = error * 2, x = x0;
+			const done = (x0 === x1) && (y0 === y1);
+			if (e2 >= dy) {
+				error += dy;
+				x0 += sx;
+			}
+			if (done || (e2 <= dx)) {		// leaving this row
+				lefts[y0] = (start < x) ? start : x;
+				rights[y0] = (start < x) ? x : start;
+				if (done)
+					break;
+				error += dx;
+				y0 += sy;
+				start = x0;
+			}
+		}
+
+		const last = Math.min(bottom + PEN_RADIUS, HEIGHT - 1);
+		for (let row = Math.max(top - PEN_RADIUS, 0); row <= last; row++) {
+			let left = WIDTH, right = -1;
+			const end = Math.min(row + PEN_RADIUS, bottom);
+			for (let y = Math.max(row - PEN_RADIUS, top); y <= end; y++) {
+				const extent = PEN[row - y + PEN_RADIUS];
+				if ((lefts[y] - extent) < left)
+					left = lefts[y] - extent;
+				if ((rights[y] + extent) > right)
+					right = rights[y] + extent;
+			}
+			this.#fill(row, Math.max(left, 0), Math.min(right, WIDTH - 1), black);
+		}
+	}
+
+	#fill(row, left, right, black) {
+		const pixels = this.pixels;
+		const first = row * ROW_BYTES + (left >> 3), last = row * ROW_BYTES + (right >> 3);
+		let firstMask = 0xFF >> (left & 7);
+		const lastMask = 0xFF & (0xFF << (7 - (right & 7)));
+
+		if (first === last)
+			firstMask &= lastMask;
+		else {
+			pixels.fill(black ? 0xFF : 0, first + 1, last);
+			if (black)
+				pixels[last] |= lastMask;
+			else
+				pixels[last] &= ~lastMask;
+		}
+		if (black)
+			pixels[first] |= firstMask;
+		else
+			pixels[first] &= ~firstMask;
+	}
+
+	static WIDTH = WIDTH;
+	static HEIGHT = HEIGHT;
+	static ROW_BYTES = ROW_BYTES;
+	static MAX_POINTS = MAX_POINTS;
+	static MAX_MESSAGE = LINE_HEADER + (MAX_POINTS * POINT_BYTES);
+
+	static line(points, black) {
+		const message = new Uint8Array(LINE_HEADER + points.length * POINT_BYTES);
+		message[0] = OP_LINE;
+		message[1] = black ? 1 : 0;
+		points.forEach(({x, y}, i) => {
+			message.set([x >> 8, x & 0xFF, y], LINE_HEADER + i * POINT_BYTES);
+		});
+		return message;
+	}
+	static clear() {
+		return Uint8Array.of(OP_CLEAR);
+	}
+	// Messages that replace the whole picture. The pixels are in the same format as the pixels property.
+	static picture(pixels) {
+		const drawing = new Drawing(() => {}), messages = [];
+		drawing.pixels.set(pixels);
+		for (let y = 0; y < HEIGHT; y += messages.at(-1)[2])
+			messages.push(Uint8Array.of(OP_ROWS, ...drawing.read(y, MAX_ROWS_MESSAGE - 1)));
+		return messages;
+	}
+	// Messages that set a list of pixels, each {x, y, black}. If a pixel is listed more than once, the last one is used.
+	static pixels(list) {
+		const colors = new Map;
+		for (const {x, y, black} of list) {
+			if (!Number.isInteger(x) || !Number.isInteger(y) || (x < 0) || (x >= WIDTH) || (y < 0) || (y >= HEIGHT))
+				throw new RangeError(`no pixel at ${x}, ${y}`);
+			colors.set(y * WIDTH + x, black ? 1 : 0);
+		}
+
+		const runs = [[], []];		// white, black
+		let last;
+		for (const position of [...colors.keys()].sort((a, b) => a - b)) {
+			const black = colors.get(position);
+			if (last && (last.black === black) && ((last.position + last.count) === position) && (last.count < MAX_RUN))
+				last.count++;
+			else
+				runs[black].push(last = {position, black, count: 1});
+		}
+
+		return runs.flatMap((runs, black) => {
+			const messages = [];
+			for (let i = 0; i < runs.length; i += MAX_POINTS) {
+				const message = [OP_PIXELS, black];
+				for (const {position, count} of runs.slice(i, i + MAX_POINTS))
+					message.push(position >> 9, (position >> 1) & 0xFF, ((position & 1) << 7) | (count - 1));
+				messages.push(Uint8Array.from(message));
+			}
+			return messages;
+		});
+	}
+}
+// END drawing.mjs
+return Drawing;
+})();
+
+// These match bluetooth.js, which describes them
+const SERVICE = "4a5f0001-6c1e-4d0b-9a35-52f7c8d1b9e0";
+const DRAW = "4a5f0002-6c1e-4d0b-9a35-52f7c8d1b9e0";
+const PICTURE = "4a5f0003-6c1e-4d0b-9a35-52f7c8d1b9e0";
+const CHANGES = "4a5f0004-6c1e-4d0b-9a35-52f7c8d1b9e0";
+
+const POLL = 250;			// ms between asking for changes made by others
+const RECONNECT = 2000;
+
+const element = id => document.getElementById(id);
+const canvas = element("canvas");
+const context = canvas.getContext("2d");
+const drawing = new Drawing(show);
+
+let device;					// undefined when not connected and not trying to be
+let connection;				// the current attempt. a new object each time, so that an old one knows to stop.
+let ready = false;			// true when this page has the frame's picture
+let black = true;
+const strokes = new Map;	// pointerId -> stroke in progress
+
+// What still has to be sent and received. Bluetooth allows one operation at a time, so "exchange" does these in turn.
+let outgoing = [];			// {message, done, stroke, black, sending}
+let top = 0, bottom = 0;	// rows to get
+let waiting = [];			// called when there are no more rows to get
+let wake = () => {};
+
+// Copy rows of the drawing to the canvas
+function show(y, height) {
+	paint(context, drawing.pixels, y, height);
+}
+
+function paint(context, pixels, y, height) {
+	const {WIDTH, ROW_BYTES} = Drawing;
+	const image = context.createImageData(WIDTH, height);
+	const out = new Uint32Array(image.data.buffer);
+	for (let row = 0, i = 0; row < height; row++) {
+		const start = (y + row) * ROW_BYTES;
+		for (let x = 0; x < WIDTH; x++)
+			out[i++] = (pixels[start + (x >> 3)] & (0x80 >> (x & 7))) ? 0xFF000000 : 0xFFFFFFFF;
+	}
+	context.putImageData(image, 0, y);
+}
+
+function setStatus(text) {
+	element("status").textContent = text;
+}
+
+function setReady(value) {
+	ready = value;
+	document.body.classList.toggle("offline", !ready);
+	for (const id of ["color", "clear", "get", "save", "send", "sendImage"])
+		element(id).disabled = !ready;
+	element("connect").textContent = device ? "Disconnect" : "Connect";
+	if (!ready) {
+		strokes.clear();
+		const error = new Error("The photo frame disconnected");
+		outgoing.forEach(({done}) => done?.reject(error));
+		waiting.forEach(({reject}) => reject(error));
+		outgoing = [];
+		waiting = [];
+	}
+}
+
+// Connection
+
+async function run() {
+	while (device) {
+		const current = connection = {};
+		const server = device.gatt;
+		try {
+			setStatus("Connecting…");
+			await server.connect();
+			const service = await server.getPrimaryService(SERVICE);
+			const draw = await service.getCharacteristic(DRAW);
+			const picture = await service.getCharacteristic(PICTURE);
+			const changes = await service.getCharacteristic(CHANGES);
+
+			setStatus("Getting the picture…");
+			top = 0;
+			bottom = Drawing.HEIGHT;
+			while (device && (connection === current))
+				await exchange(draw, picture, changes);
+		}
+		catch (e) {
+			console.warn(e);
+		}
+		server.disconnect();
+		if (connection !== current)
+			return;
+
+		setReady(false);
+		if (device) {
+			setStatus("Connection lost. Trying again…");
+			await new Promise(resolve => setTimeout(resolve, RECONNECT));
+			if (connection !== current)
+				return;
+		}
+	}
+}
+
+// Does the most important thing there is to do
+async function exchange(draw, picture, changes) {
+	if (outgoing.length) {
+		const item = outgoing[0];
+		item.sending = true;
+		await draw.writeValueWithResponse(item.message);
+		if (item === outgoing[0])
+			outgoing.shift();
+		item.done?.resolve();
+	}
+	else if (top < bottom) {
+		const y = top;
+		top = bottom;		// anything that changes while waiting is added to this
+		const end = bottom;
+		await picture.writeValueWithResponse(Uint8Array.of(y));
+		const {buffer, byteOffset, byteLength} = await picture.readValue();
+		const next = y + drawing.write(new Uint8Array(buffer, byteOffset, byteLength));
+		// The frame didn't have these yet when it replied
+		outgoing.forEach(({message}) => drawing.apply(message));
+
+		if (next < end)
+			want(next, end);
+		if (top < bottom)
+			return;
+		if (!ready) {
+			setReady(true);
+			setStatus(`Connected to ${device?.name ?? "photo frame"}`);
+		}
+		waiting.splice(0).forEach(({resolve}) => resolve());
+	}
+	else {
+		const value = await changes.readValue();
+		if (value.byteLength)
+			want(value.getUint8(0), value.getUint8(0) + value.getUint8(1));
+		else if (!outgoing.length && (top >= bottom)) {
+			await new Promise(resolve => {
+				wake = resolve;
+				setTimeout(resolve, POLL);
+			});
+		}
+	}
+}
+
+function want(from, to) {
+	if (top < bottom) {
+		top = Math.min(top, from);
+		bottom = Math.max(bottom, to);
+	}
+	else {
+		top = from;
+		bottom = to;
+	}
+}
+
+// Draw here now, and on the frame when it's ready
+function send(message, stroke) {
+	drawing.apply(message);
+
+	// Bluetooth is slower than a finger. Points that are waiting to be sent go together, so drawing doesn't fall behind.
+	if (stroke) {
+		for (let i = outgoing.length - 1; i >= 0; i--) {
+			const item = outgoing[i];
+			if (!item.stroke || item.sending || (item.black !== stroke.black))
+				break;
+			if (item.stroke !== stroke)
+				continue;
+			const added = message.subarray(5);		// without the header and the first point, which it already has
+			if ((item.message.length + added.length) > Drawing.MAX_MESSAGE)
+				break;
+			const both = new Uint8Array(item.message.length + added.length);
+			both.set(item.message);
+			both.set(added, item.message.length);
+			item.message = both;
+			return;
+		}
+	}
+
+	const item = {message, stroke, black: stroke?.black};
+	outgoing.push(item);
+	wake();
+	return item;
+}
+
+// Resolves when the frame has drawn them. The list is [{x, y, black}, ...]
+async function setPixels(list) {
+	await sendAll(Drawing.pixels(list));		// throws if a pixel is invalid
+}
+
+// Resolves when the frame has drawn all of the messages
+async function sendAll(messages, onProgress) {
+	if (!ready)
+		throw new Error("Not connected");
+	let sent = 0;
+	await Promise.all(messages.map(message => new Promise((resolve, reject) => {
+		send(message).done = {
+			resolve() {
+				onProgress?.(++sent / messages.length);
+				resolve();
+			},
+			reject
+		};
+	})));
+}
+
+// Resolves to what the frame has now: 400 by 240 pixels, one bit each, 50 bytes per row, 1 is black
+async function getPicture() {
+	if (!ready)
+		throw new Error("Not connected");
+	want(0, Drawing.HEIGHT);
+	wake();
+	await new Promise((resolve, reject) => waiting.push({resolve, reject}));
+	return drawing.pixels.slice();
+}
+
+// For use from the browser's console or another script
+window.photoFrame = {setPixels, getPicture};
+
+element("connect").addEventListener("click", async () => {
+	if (device) {
+		const {gatt} = device;
+		device = connection = undefined;
+		gatt.disconnect();
+		wake();
+		setReady(false);
+		setStatus("Not connected");
+		return;
+	}
+
+	if (!navigator.bluetooth) {
+		setStatus(window.isSecureContext ?
+			"This browser can't use Bluetooth. Use Chrome or Edge on a computer or an Android phone." :
+			"Bluetooth only works if this page is opened from a file or an https address.");
+		return;
+	}
+
+	try {
+		const chosen = await navigator.bluetooth.requestDevice({filters: [{services: [SERVICE]}]});
+		if (device)
+			return;
+		device = chosen;
+	}
+	catch (e) {
+		if ("NotFoundError" !== e.name)		// not just canceled
+			setStatus(`Bluetooth isn't available: ${e.message}`);
+		return;
+	}
+	device.addEventListener("gattserverdisconnected", () => wake());
+	setReady(false);
+	run();
+});
+
+// Drawing
+
+function toPoint(event) {
+	const bounds = canvas.getBoundingClientRect();
+	const scale = (value, start, size, limit) =>
+		Math.min(Math.max(Math.floor((value - start) * limit / size), 0), limit - 1);
+	return {
+		x: scale(event.clientX, bounds.left, bounds.width, Drawing.WIDTH),
+		y: scale(event.clientY, bounds.top, bounds.height, Drawing.HEIGHT)
+	};
+}
+
+// Send what each finger has drawn since the last call. The first point is the last one already sent.
+function flush() {
+	for (const stroke of strokes.values()) {
+		const {points} = stroke;
+		while (points.length > 1) {
+			send(Drawing.line(points.slice(0, Drawing.MAX_POINTS), stroke.black), stroke);
+			points.splice(0, Math.min(points.length, Drawing.MAX_POINTS) - 1);
+		}
+	}
+}
+
+let scheduled = false;
+function schedule() {
+	if (scheduled)
+		return;
+	scheduled = true;
+	requestAnimationFrame(() => {
+		scheduled = false;
+		flush();
+	});
+}
+
+canvas.addEventListener("pointerdown", event => {
+	if (!ready || event.button)
+		return;
+	event.preventDefault();
+	canvas.setPointerCapture(event.pointerId);
+	const stroke = {points: [toPoint(event)], black};
+	strokes.set(event.pointerId, stroke);
+	send(Drawing.line(stroke.points, black), stroke);		// so that a tap makes a dot
+});
+canvas.addEventListener("pointermove", event => {
+	const points = strokes.get(event.pointerId)?.points;
+	if (!points)
+		return;
+	const events = event.getCoalescedEvents?.() ?? [];
+	for (const each of events.length ? events : [event]) {
+		const point = toPoint(each), last = points.at(-1);
+		if ((point.x !== last.x) || (point.y !== last.y))
+			points.push(point);
+	}
+	if (points.length > 1)
+		schedule();
+});
+function finish(event) {
+	flush();
+	strokes.delete(event.pointerId);
+}
+canvas.addEventListener("pointerup", finish);
+canvas.addEventListener("pointercancel", finish);
+
+// Images
+
+const {WIDTH, HEIGHT, ROW_BYTES} = Drawing;
+let image;				// the chosen image
+let gray;				// it at the size of the display, one byte per pixel
+let dithered;			// what will be sent, in the same format as drawing.pixels
+
+function scaleImage() {
+	const scaled = new OffscreenCanvas(WIDTH, HEIGHT).getContext("2d");
+	scaled.fillStyle = "#fff";		// shows around an image that doesn't fill the display, and through transparency
+	scaled.fillRect(0, 0, WIDTH, HEIGHT);
+	scaled.imageSmoothingQuality = "high";
+
+	const scale = Math[element("whole").checked ? "min" : "max"](WIDTH / image.width, HEIGHT / image.height);
+	const width = image.width * scale, height = image.height * scale;
+	scaled.drawImage(image, (WIDTH - width) / 2, (HEIGHT - height) / 2, width, height);
+
+	const {data} = scaled.getImageData(0, 0, WIDTH, HEIGHT);
+	gray = new Uint8Array(WIDTH * HEIGHT);
+	for (let i = 0; i < gray.length; i++)
+		gray[i] = data[i * 4] * 0.299 + data[i * 4 + 1] * 0.587 + data[i * 4 + 2] * 0.114;
+}
+
+// Floyd-Steinberg. Each pixel becomes black or white, and the difference is passed on to its neighbors. Alternating
+// the direction of each row avoids visible diagonal patterns.
+function dither() {
+	// Makes grays lighter or darker, and keeps black and white as they are
+	const power = 2 ** (element("balance").value / -50);
+	const levels = Float32Array.from({length: 256}, (_, i) => 255 * (i / 255) ** power);
+
+	dithered = new Uint8Array(ROW_BYTES * HEIGHT);
+	let errors = new Float32Array(WIDTH + 2), next = new Float32Array(WIDTH + 2);		// one extra at each end
+	for (let y = 0; y < HEIGHT; y++) {
+		const step = (y & 1) ? -1 : 1;
+		for (let n = 0, x = (y & 1) ? WIDTH - 1 : 0; n < WIDTH; n++, x += step) {
+			const value = levels[gray[y * WIDTH + x]] + errors[x + 1];
+			const white = value >= 128;
+			const error = value - (white ? 255 : 0);
+			if (!white)
+				dithered[y * ROW_BYTES + (x >> 3)] |= 0x80 >> (x & 7);
+			errors[x + 1 + step] += error * 7 / 16;
+			next[x + 1 - step] += error * 3 / 16;
+			next[x + 1] += error * 5 / 16;
+			next[x + 1 + step] += error * 1 / 16;
+		}
+		[errors, next] = [next, errors.fill(0)];
+	}
+	paint(element("preview").getContext("2d"), dithered, 0, HEIGHT);
+}
+
+element("choose").addEventListener("click", () => element("file").click());
+element("file").addEventListener("change", async () => {
+	const [file] = element("file").files;
+	element("file").value = "";		// so that the same file can be chosen again
+	if (!file)
+		return;
+
+	try {
+		image = await createImageBitmap(file);
+	}
+	catch {
+		setStatus("This browser can't open that image. Try a JPEG or PNG.");
+		return;
+	}
+	scaleImage();
+	dither();
+	element("imageControls").hidden = false;
+});
+element("balance").addEventListener("input", dither);
+element("whole").addEventListener("change", () => {
+	scaleImage();
+	dither();
+});
+element("sendImage").addEventListener("click", async () => {
+	element("sendImage").disabled = true;		// until it's sent
+	try {
+		flush();
+		setStatus("Sending the image…");
+		await sendAll(Drawing.picture(dithered), progress => setStatus(`Sending the image… ${Math.round(progress * 100)}%`));
+		setStatus("Image sent");
+	}
+	catch (e) {
+		console.warn(e);		// the status already says that the connection was lost
+	}
+	element("sendImage").disabled = !ready;
+});
+
+// Buttons
+
+element("color").addEventListener("click", () => {
+	black = !black;
+	element("color").classList.toggle("white", !black);
+	element("colorName").textContent = black ? "Black" : "White";
+});
+element("clear").addEventListener("click", () => {
+	flush();
+	send(Drawing.clear());
+});
+element("get").addEventListener("click", async () => {
+	try {
+		setStatus("Getting the picture…");
+		await getPicture();
+		setStatus(`Got the picture at ${new Date().toLocaleTimeString()}`);
+	}
+	catch (e) {
+		console.warn(e);		// the status already says that the connection was lost
+	}
+});
+element("save").addEventListener("click", () => {
+	canvas.toBlob(blob => {
+		const link = document.createElement("a");
+		link.href = URL.createObjectURL(blob);
+		link.download = "photo-frame.png";
+		link.click();
+		setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+	});
+});
+element("send").addEventListener("click", async () => {
+	const list = [];
+	const lines = element("list").value.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i].trim();
+		if (!line)
+			continue;
+		const match = /^(\d+)[\s,]+(\d+)(?:[\s,]+(black|white))?$/i.exec(line);
+		const x = Number(match?.[1]), y = Number(match?.[2]);
+		if (!match || (x >= Drawing.WIDTH) || (y >= Drawing.HEIGHT)) {
+			setStatus(`Nothing sent. Line ${i + 1} isn't a pixel: ${line}`);
+			return;
+		}
+		list.push({x, y, black: "white" !== match[3]?.toLowerCase()});
+	}
+	if (!list.length) {
+		setStatus("Enter at least one pixel");
+		return;
+	}
+	try {
+		setStatus("Sending…");
+		await setPixels(list);
+		setStatus(`Sent ${list.length} ${(1 === list.length) ? "pixel" : "pixels"}`);
+	}
+	catch (e) {
+		console.warn(e);
+	}
+});
+</script>
+</body>
+</html>
