@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Photo Frame - Bluetooth</title>
+<title>Photo Frame over Bluetooth</title>
 <style>
 	* { box-sizing: border-box; }
 	html, body { min-height: 100%; margin: 0; }
@@ -80,6 +80,7 @@
 	<button id="clear" disabled>Clear</button>
 	<button id="get" disabled>Get picture</button>
 	<button id="save" disabled>Save image</button>
+	<button id="wifi" disabled>Turn off Wi-Fi</button>
 </div>
 <p id="status" role="status">Not connected</p>
 <details id="image">
@@ -422,8 +423,10 @@ const SERVICE = "4a5f0001-6c1e-4d0b-9a35-52f7c8d1b9e0";
 const DRAW = "4a5f0002-6c1e-4d0b-9a35-52f7c8d1b9e0";
 const PICTURE = "4a5f0003-6c1e-4d0b-9a35-52f7c8d1b9e0";
 const CHANGES = "4a5f0004-6c1e-4d0b-9a35-52f7c8d1b9e0";
+const WIFI = "4a5f0005-6c1e-4d0b-9a35-52f7c8d1b9e0";
 
 const POLL = 250;			// ms between asking for changes made by others
+const CHECK_WIFI = 5000;	// ms between checking whether someone else turned Wi-Fi on or off
 const RECONNECT = 2000;
 
 const element = id => document.getElementById(id);
@@ -441,6 +444,9 @@ const strokes = new Map;	// pointerId -> stroke in progress
 let outgoing = [];			// {message, done, stroke, black, sending}
 let top = 0, bottom = 0;	// rows to get
 let waiting = [];			// called when there are no more rows to get
+let wifi;					// true if the frame's Wi-Fi is on. undefined until known.
+let wifiChecked = 0;		// when
+let wifiRequest;			// {on, resolve, reject}
 let wake = () => {};
 
 // Copy rows of the drawing to the canvas
@@ -467,7 +473,7 @@ function setStatus(text) {
 function setReady(value) {
 	ready = value;
 	document.body.classList.toggle("offline", !ready);
-	for (const id of ["color", "clear", "get", "save", "send", "sendImage"])
+	for (const id of ["color", "clear", "get", "save", "send", "sendImage", "wifi"])
 		element(id).disabled = !ready;
 	element("connect").textContent = device ? "Disconnect" : "Connect";
 	if (!ready) {
@@ -475,6 +481,8 @@ function setReady(value) {
 		const error = new Error("The photo frame disconnected");
 		outgoing.forEach(({done}) => done?.reject(error));
 		waiting.forEach(({reject}) => reject(error));
+		wifiRequest?.reject(error);
+		wifi = wifiRequest = undefined;
 		outgoing = [];
 		waiting = [];
 	}
@@ -490,15 +498,18 @@ async function run() {
 			setStatus("Connecting…");
 			await server.connect();
 			const service = await server.getPrimaryService(SERVICE);
-			const draw = await service.getCharacteristic(DRAW);
-			const picture = await service.getCharacteristic(PICTURE);
-			const changes = await service.getCharacteristic(CHANGES);
+			const characteristics = {
+				draw: await service.getCharacteristic(DRAW),
+				picture: await service.getCharacteristic(PICTURE),
+				changes: await service.getCharacteristic(CHANGES),
+				wifi: await service.getCharacteristic(WIFI)
+			};
 
 			setStatus("Getting the picture…");
 			top = 0;
 			bottom = Drawing.HEIGHT;
 			while (device && (connection === current))
-				await exchange(draw, picture, changes);
+				await exchange(characteristics);
 		}
 		catch (e) {
 			console.warn(e);
@@ -518,7 +529,7 @@ async function run() {
 }
 
 // Does the most important thing there is to do
-async function exchange(draw, picture, changes) {
+async function exchange({draw, picture, changes, wifi: wifiState}) {
 	if (outgoing.length) {
 		const item = outgoing[0];
 		item.sending = true;
@@ -527,6 +538,16 @@ async function exchange(draw, picture, changes) {
 			outgoing.shift();
 		item.done?.resolve();
 	}
+	else if (wifiRequest) {
+		const request = wifiRequest;
+		await wifiState.writeValueWithResponse(Uint8Array.of(request.on ? 1 : 0));
+		if (request === wifiRequest)
+			wifiRequest = undefined;
+		await checkWiFi(wifiState);
+		request.resolve();
+	}
+	else if (undefined === wifi)
+		await checkWiFi(wifiState);
 	else if (top < bottom) {
 		const y = top;
 		top = bottom;		// anything that changes while waiting is added to this
@@ -551,13 +572,21 @@ async function exchange(draw, picture, changes) {
 		const value = await changes.readValue();
 		if (value.byteLength)
 			want(value.getUint8(0), value.getUint8(0) + value.getUint8(1));
-		else if (!outgoing.length && (top >= bottom)) {
+		else if ((Date.now() - wifiChecked) > CHECK_WIFI)
+			await checkWiFi(wifiState);
+		else if (!outgoing.length && !wifiRequest && (top >= bottom)) {
 			await new Promise(resolve => {
 				wake = resolve;
 				setTimeout(resolve, POLL);
 			});
 		}
 	}
+}
+
+async function checkWiFi(wifiState) {
+	wifi = 0 !== (await wifiState.readValue()).getUint8(0);
+	wifiChecked = Date.now();
+	element("wifi").textContent = wifi ? "Turn off Wi-Fi" : "Turn on Wi-Fi";
 }
 
 function want(from, to) {
@@ -631,8 +660,26 @@ async function getPicture() {
 	return drawing.pixels.slice();
 }
 
+// Resolves to true if the frame's Wi-Fi is on
+async function getWiFi() {
+	if (!ready)
+		throw new Error("Not connected");
+	return wifi;
+}
+
+// Resolves when the frame has accepted the change
+async function setWiFi(on) {
+	if (!ready)
+		throw new Error("Not connected");
+	wifiRequest?.reject(new Error("Replaced by a newer request"));
+	await new Promise((resolve, reject) => {
+		wifiRequest = {on, resolve, reject};
+		wake();
+	});
+}
+
 // For use from the browser's console or another script
-window.photoFrame = {setPixels, getPicture};
+window.photoFrame = {setPixels, getPicture, getWiFi, setWiFi};
 
 element("connect").addEventListener("click", async () => {
 	if (device) {
@@ -838,6 +885,19 @@ element("get").addEventListener("click", async () => {
 	catch (e) {
 		console.warn(e);		// the status already says that the connection was lost
 	}
+});
+element("wifi").addEventListener("click", async () => {
+	element("wifi").disabled = true;		// until it's done
+	try {
+		const on = !wifi;
+		setStatus(on ? "Turning on Wi-Fi…" : "Turning off Wi-Fi…");
+		await setWiFi(on);
+		setStatus(on ? "Wi-Fi is on" : "Wi-Fi is off. It comes back on here, or when the frame is reset.");
+	}
+	catch (e) {
+		console.warn(e);		// the status already says that the connection was lost
+	}
+	element("wifi").disabled = !ready;
 });
 element("save").addEventListener("click", () => {
 	canvas.toBlob(blob => {
